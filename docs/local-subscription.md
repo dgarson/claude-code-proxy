@@ -85,6 +85,7 @@ The queue is bounded and observations can be dropped on overload.
 `~/.local/state/claude-code-proxy/qwen-shadow.jsonl` contains decision
 comparisons, scores where available, IDs, and latency. It does not
 contain request bodies, prompts, command arguments, or credentials.
+The worker does not inherit provider API credentials from Raine.
 
 Verification covers requests with and without the opt-in header, byte
 preservation for the Claude safety verdict, and live synthetic opt-in

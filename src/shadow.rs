@@ -50,12 +50,18 @@ impl Shadow {
                         child = None;
                     }
                     if child.is_none() {
-                        match Command::new(&worker)
+                        let mut command = Command::new(&worker);
+                        command
+                            .env_clear()
                             .stdin(Stdio::piped())
                             .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .spawn()
-                        {
+                            .stderr(Stdio::null());
+                        for key in ["HOME", "CCP_QWEN_SHADOW_LOG", "CCP_QWEN_SHADOW_TEMPLATE"] {
+                            if let Some(value) = std::env::var_os(key) {
+                                command.env(key, value);
+                            }
+                        }
+                        match command.spawn() {
                             Ok(mut process) => {
                                 if let Some(input) = process.stdin.take() {
                                     child = Some((process, BufWriter::new(input)));
