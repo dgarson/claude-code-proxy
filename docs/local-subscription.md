@@ -53,3 +53,40 @@ Raine's existing WebSocket capture covers Codex on WebSocket.
 Gzip and Brotli responses are decoded only in the bounded capture tap.
 Brotli uses brotli-decompressor 6.4.2 (BSD-3-Clause or MIT) and its
 alloc-no-stdlib 3.0.0 and alloc-stdlib 0.3.0 dependencies (BSD-3-Clause).
+
+## Per-session Qwen4 shadow review
+
+The Mac service can start the local Qwen4 observer when a completed
+safety review arrives from an opted-in Claude Code session. To opt in
+for one process, include this header in its environment:
+
+```sh
+ANTHROPIC_CUSTOM_HEADERS='x-raine-qwen-shadow: 1' claude --permission-mode auto
+```
+
+The same launch works with `--model gpt-6.2-sol` or
+`--model opencode-go/deepseek-v4.1-flash`. Keep existing custom headers as
+additional newline-separated lines when needed. Raine consumes the flag
+locally. A missing flag leaves the session out of shadow review.
+
+The observer forwards no decisions back to the client. It compares Qwen4
+with an evaluated Claude inline verdict or a completed standalone
+Anthropic classifier score. Native review prompts are reconstructed from
+the original message history and matched proposed tool call, using a
+local copy of the previously captured standalone rubric. That
+reconstruction cannot see Anthropic's internal classifier context.
+Standalone comparisons replay the system and conversation content. A
+legacy review from a session known to use both Codex and Go is labeled
+`codex-and-go` because the caller cannot always be attributed reliably.
+
+The Mac starts an isolated llama.cpp listener on loopback when the first
+observation reaches the worker. It releases Qwen4 after two idle minutes.
+The queue is bounded and observations can be dropped on overload.
+`~/.local/state/claude-code-proxy/qwen-shadow.jsonl` contains decision
+comparisons, scores where available, IDs, and latency. It does not
+contain request bodies, prompts, command arguments, or credentials.
+
+Verification covers requests with and without the opt-in header, byte
+preservation for the Claude safety verdict, and live synthetic opt-in
+reviews for Claude, Codex, and Go. This remains independent of the
+gateway's raw traffic capture settings.

@@ -1,4 +1,5 @@
 //! Loopback-only relay for Claude Code's own Anthropic subscription connection.
+use crate::shadow::{self, Review, Shadow};
 use crate::traffic::{
     MAX_SSE_CAPTURE_BYTES, TrafficCapture, TrafficCaptureOptions, create_traffic_capture,
     full_request_capture_enabled,
@@ -25,6 +26,7 @@ const ANTHROPIC_ORIGIN: &str = "https://api.anthropic.com";
 struct SubscriptionRelay {
     client: reqwest::Client,
     origin: String,
+    shadow: Option<Shadow>,
 }
 
 impl SubscriptionRelay {
@@ -34,7 +36,11 @@ impl SubscriptionRelay {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(std::time::Duration::from_secs(10))
             .build()?;
-        Ok(Self { client, origin })
+        Ok(Self {
+            client,
+            origin,
+            shadow: None,
+        })
     }
 
     fn layer(self, app: Router) -> Router {
@@ -46,6 +52,7 @@ impl SubscriptionRelay {
         parts: axum::http::request::Parts,
         body: Bytes,
         capture: Option<TrafficCapture>,
+        shadow: Option<Review>,
     ) -> Response {
         let bearer = parts
             .headers
@@ -72,11 +79,7 @@ impl SubscriptionRelay {
                 &body,
             );
             if let Ok(payload) = serde_json::from_slice::<Value>(&body) {
-                standalone = payload.get("system").and_then(Value::as_array)
-                    .is_some_and(|blocks| blocks.iter().any(|block| {
-                        block.get("text").and_then(Value::as_str)
-                            .is_some_and(|text| text.starts_with("You are a security monitor for autonomous AI coding agents."))
-                    }));
+                standalone = shadow::is_standalone_review(&payload);
                 capture.write_json("020-upstream-request", &payload);
             }
         }
@@ -96,13 +99,17 @@ impl SubscriptionRelay {
         };
         let status = upstream.status();
         let headers = end_to_end_headers(upstream.headers());
-        let mut response = if let Some(capture) = capture {
-            capture.write_json("030-upstream-response-headers", &json!({
+        let shadow = shadow.filter(|_| status.is_success());
+        let mut response = if capture.is_some() || shadow.is_some() {
+            if let Some(capture) = &capture {
+                capture.write_json("030-upstream-response-headers", &json!({
                 "status": status.as_u16(),
                 "headers": headers.iter().filter_map(|(name, value)| value.to_str().ok().map(|value| (name.as_str(), value))).collect::<std::collections::BTreeMap<_, _>>(),
-            }));
+                }));
+            }
             let mut tap = VerdictCapture {
                 capture,
+                shadow,
                 body: Vec::new(),
                 truncated: false,
                 encoding: headers.get(header::CONTENT_ENCODING).cloned(),
@@ -133,14 +140,20 @@ pub(crate) fn attach(app: Router, address: std::net::SocketAddr) -> anyhow::Resu
         address.ip().to_canonical().is_loopback(),
         "Claude subscription passthrough requires a loopback listener"
     );
-    Ok(SubscriptionRelay::new(ANTHROPIC_ORIGIN.into())?.layer(app))
+    let mut relay = SubscriptionRelay::new(ANTHROPIC_ORIGIN.into())?;
+    relay.shadow = Shadow::configured();
+    Ok(relay.layer(app))
 }
 
 async fn relay_claude(
     State(relay): State<SubscriptionRelay>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
+    let opted_in = request
+        .headers_mut()
+        .remove(shadow::OPT_IN)
+        .is_some_and(|header| header.as_bytes() == b"1");
     if request.method() != Method::POST
         || !matches!(
             request.uri().path(),
@@ -162,8 +175,29 @@ async fn relay_claude(
     struct Model<'a> {
         model: &'a str,
     }
-    let native_claude = serde_json::from_slice::<Model<'_>>(&body)
-        .is_ok_and(|request| request.model.starts_with("claude-"));
+    let model = serde_json::from_slice::<Model<'_>>(&body)
+        .ok()
+        .map(|request| request.model);
+    let native_claude = model.is_some_and(|model| model.starts_with("claude-"));
+    let review = if opted_in
+        && body.len() <= 4 * 1024 * 1024
+        && parts.uri.path() == "/v1/messages"
+        && let Some(worker) = &relay.shadow
+        && let Some(session) = shadow::session_id(&parts.headers)
+    {
+        if native_claude {
+            serde_json::from_slice::<Value>(&body)
+                .ok()
+                .and_then(|request| worker.review(session, &request))
+        } else {
+            if let Some(model) = model {
+                worker.note_provider(session, model);
+            }
+            None
+        }
+    } else {
+        None
+    };
     let capture = if native_claude || full_request_capture_enabled() {
         create_traffic_capture(TrafficCaptureOptions {
             req_id: Uuid::new_v4().to_string(),
@@ -196,7 +230,7 @@ async fn relay_claude(
         );
     }
     if native_claude {
-        relay.forward(parts, body, capture).await
+        relay.forward(parts, body, capture, review).await
     } else {
         parts.headers.remove(header::AUTHORIZATION);
         parts.headers.remove("x-api-key");
@@ -206,7 +240,8 @@ async fn relay_claude(
 
 // Observe a bounded copy. The stream sent to Claude Code is unchanged.
 struct VerdictCapture {
-    capture: TrafficCapture,
+    capture: Option<TrafficCapture>,
+    shadow: Option<Review>,
     body: Vec<u8>,
     truncated: bool,
     encoding: Option<header::HeaderValue>,
@@ -247,6 +282,15 @@ impl Drop for VerdictCapture {
             .as_ref()
             .and_then(|value| value.to_str().ok())
             .unwrap_or("identity");
+        let Some(capture) = self.capture.take() else {
+            if let Some(shadow) = self.shadow.take() {
+                shadow.submit(std::mem::take(&mut self.body), encoding, self.truncated);
+            }
+            return;
+        };
+        if let Some(shadow) = self.shadow.take() {
+            shadow.submit(self.body.clone(), encoding, self.truncated);
+        }
         let (decoded, decoded_ok) = match decode_capture(&self.body, encoding) {
             Ok(mut bytes) => {
                 self.truncated |= bytes.len() > MAX_SSE_CAPTURE_BYTES;
@@ -302,7 +346,7 @@ impl Drop for VerdictCapture {
                     .filter_map(|block| block.get("text"))
             })
             .collect();
-        self.capture.write_json(
+        capture.write_json(
             "034-safeguard-results",
             &json!({
                 "tool_use_ids": tool_use_ids, "safeguard_results": verdicts,
@@ -371,7 +415,8 @@ mod tests {
         let path = tempfile::tempdir().unwrap();
         {
             let mut tap = VerdictCapture {
-                capture: crate::traffic::test_capture(path.path().to_path_buf()),
+                capture: Some(crate::traffic::test_capture(path.path().to_path_buf())),
+                shadow: None,
                 body: Vec::new(),
                 truncated: false,
                 encoding: None,
@@ -419,6 +464,7 @@ mod tests {
                     assert_eq!(request.uri().query(), Some("beta=true"));
                     assert_eq!(request.headers()[header::AUTHORIZATION], "Bearer fixture");
                     assert_eq!(request.headers()["anthropic-beta"], BETA);
+                    assert!(!request.headers().contains_key(shadow::OPT_IN));
                     assert!(!request.headers().contains_key("x-hop-fixture"));
                     assert_eq!(to_bytes(request.into_body(), 8192).await.unwrap(), INPUT);
                     (
@@ -450,6 +496,7 @@ mod tests {
             "/v1/messages",
             post(|request: Request| async move {
                 assert!(!request.headers().contains_key(header::AUTHORIZATION));
+                assert!(!request.headers().contains_key(shadow::OPT_IN));
                 let body = to_bytes(request.into_body(), 8192).await.unwrap();
                 String::from_utf8(body.to_vec()).unwrap()
             }),
@@ -461,6 +508,7 @@ mod tests {
                 .uri(path)
                 .header(header::AUTHORIZATION, "Bearer fixture")
                 .header("anthropic-beta", BETA)
+                .header(shadow::OPT_IN, "1")
                 .header(header::CONNECTION, "x-hop-fixture")
                 .header("x-hop-fixture", "discard")
                 .body(Body::from(body))
