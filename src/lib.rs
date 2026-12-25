@@ -13,6 +13,7 @@ pub mod request_identity;
 pub mod retry;
 pub mod server;
 pub mod session;
+mod subscription_relay;
 pub mod traffic;
 pub mod tui;
 
