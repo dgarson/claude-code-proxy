@@ -7,6 +7,34 @@ binary="$HOME/.local/bin/claude-code-proxy-local"
 worker="$HOME/.local/libexec/raine-claude-code-proxy"
 unit="$HOME/.config/systemd/user/raine-claude-code-proxy.service"
 case "${1:-}" in
+agents)
+  agent_dir="$HOME/.claude/agents"
+  test ! -L "$agent_dir"
+  mkdir -p -- "$agent_dir"
+  names=(go-triage.md go-mechanic.md go-extract.md)
+  for name in "${names[@]}"; do
+    target="$agent_dir/$name"
+    if [[ -e $target || -L $target ]]; then
+      if [[ ! -f $target || -L $target ]] || ! cmp -s "$dir/$name" "$target"; then
+        printf 'Existing agent differs: %s\n' "$target" >&2
+        exit 1
+      fi
+    fi
+  done
+  for name in "${names[@]}"; do
+    target="$agent_dir/$name"
+    if [[ ! -e $target ]]; then
+      temporary=$(mktemp "$agent_dir/.raine-agent.XXXXXX")
+      if /usr/bin/install -m 0600 "$dir/$name" "$temporary" && ln "$temporary" "$target"; then
+        rm -f -- "$temporary"
+      else
+        rm -f -- "$temporary"
+        exit 1
+      fi
+    fi
+    printf '%s\n' "Available in Claude Code: ${name%.md}"
+  done
+  ;;
 stage)
   source=${2:?Provide the local Linux binary}
   test -x "$source"
@@ -52,7 +80,7 @@ source, proxy, claude = map(Path, sys.argv[1:])
 settings = claude / 'settings.json'
 backup = proxy / 'settings.before-raine.json'
 agents = claude / 'agents'
-names = ('codex-builder.md', 'go-researcher.md')
+names = ('codex-builder.md', 'go-researcher.md', 'go-triage.md', 'go-mechanic.md', 'go-extract.md')
 targets = [backup, *(agents / name for name in names)]
 assert settings.is_file() and not settings.is_symlink()
 assert not agents.is_symlink()
@@ -97,7 +125,7 @@ PY
   fi
   ;;
 *)
-  printf 'Usage: %s stage /absolute/path/to/linux-binary | activate\n' "$0" >&2
+  printf 'Usage: %s stage /absolute/path/to/linux-binary | activate | agents\n' "$0" >&2
   exit 2
   ;;
 esac
