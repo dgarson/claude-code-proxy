@@ -1,4 +1,8 @@
 //! Loopback-only relay for Claude Code's own Anthropic subscription connection.
+use crate::traffic::{
+    MAX_SSE_CAPTURE_BYTES, TrafficCapture, TrafficCaptureOptions, create_traffic_capture,
+    full_request_capture_enabled,
+};
 use axum::{
     Router,
     body::{Body, Bytes, to_bytes},
@@ -7,7 +11,11 @@ use axum::{
     middleware::{self, Next},
     response::Response,
 };
+use futures_util::StreamExt;
 use serde::Deserialize;
+use serde_json::{Value, json};
+use std::io::Read;
+use uuid::Uuid;
 
 use crate::anthropic::{MAX_ANTHROPIC_REQUEST_BYTES, json_error};
 
@@ -33,7 +41,12 @@ impl SubscriptionRelay {
         app.layer(middleware::from_fn_with_state(self, relay_claude))
     }
 
-    async fn forward(&self, parts: axum::http::request::Parts, body: Bytes) -> Response {
+    async fn forward(
+        &self,
+        parts: axum::http::request::Parts,
+        body: Bytes,
+        capture: Option<TrafficCapture>,
+    ) -> Response {
         let bearer = parts
             .headers
             .get(header::AUTHORIZATION)
@@ -48,10 +61,29 @@ impl SubscriptionRelay {
             );
         }
         let target = format!("{}{}", self.origin, parts.uri.path_and_query().unwrap());
+        let headers = end_to_end_headers(&parts.headers);
+        let mut standalone = false;
+        if let Some(capture) = &capture {
+            capture.write_full_request(
+                "022-full-upstream-request",
+                "POST",
+                &target,
+                &headers,
+                &body,
+            );
+            if let Ok(payload) = serde_json::from_slice::<Value>(&body) {
+                standalone = payload.get("system").and_then(Value::as_array)
+                    .is_some_and(|blocks| blocks.iter().any(|block| {
+                        block.get("text").and_then(Value::as_str)
+                            .is_some_and(|text| text.starts_with("You are a security monitor for autonomous AI coding agents."))
+                    }));
+                capture.write_json("020-upstream-request", &payload);
+            }
+        }
         let result = self
             .client
             .post(target)
-            .headers(end_to_end_headers(&parts.headers))
+            .headers(headers)
             .body(body)
             .send()
             .await;
@@ -64,7 +96,29 @@ impl SubscriptionRelay {
         };
         let status = upstream.status();
         let headers = end_to_end_headers(upstream.headers());
-        let mut response = Response::new(Body::from_stream(upstream.bytes_stream()));
+        let mut response = if let Some(capture) = capture {
+            capture.write_json("030-upstream-response-headers", &json!({
+                "status": status.as_u16(),
+                "headers": headers.iter().filter_map(|(name, value)| value.to_str().ok().map(|value| (name.as_str(), value))).collect::<std::collections::BTreeMap<_, _>>(),
+            }));
+            let mut tap = VerdictCapture {
+                capture,
+                body: Vec::new(),
+                truncated: false,
+                encoding: headers.get(header::CONTENT_ENCODING).cloned(),
+                standalone,
+            };
+            Response::new(Body::from_stream(upstream.bytes_stream().map(
+                move |chunk| {
+                    if let Ok(bytes) = &chunk {
+                        tap.extend(bytes);
+                    }
+                    chunk
+                },
+            )))
+        } else {
+            Response::new(Body::from_stream(upstream.bytes_stream()))
+        };
         *response.status_mut() = status;
         *response.headers_mut() = headers;
         response
@@ -110,12 +164,146 @@ async fn relay_claude(
     }
     let native_claude = serde_json::from_slice::<Model<'_>>(&body)
         .is_ok_and(|request| request.model.starts_with("claude-"));
+    let capture = if native_claude || full_request_capture_enabled() {
+        create_traffic_capture(TrafficCaptureOptions {
+            req_id: Uuid::new_v4().to_string(),
+            session_id: parts
+                .headers
+                .get("x-claude-code-session-id")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
+            session_seq: None,
+            provider: Some(
+                if native_claude {
+                    "anthropic"
+                } else {
+                    "gateway-client"
+                }
+                .into(),
+            ),
+            state_dir_override: None,
+        })
+    } else {
+        None
+    };
+    if let Some(capture) = &capture {
+        capture.write_full_request(
+            "005-full-incoming-request",
+            "POST",
+            &parts.uri.to_string(),
+            &parts.headers,
+            &body,
+        );
+    }
     if native_claude {
-        relay.forward(parts, body).await
+        relay.forward(parts, body, capture).await
     } else {
         parts.headers.remove(header::AUTHORIZATION);
         parts.headers.remove("x-api-key");
         next.run(Request::from_parts(parts, Body::from(body))).await
+    }
+}
+
+// Observe a bounded copy. The stream sent to Claude Code is unchanged.
+struct VerdictCapture {
+    capture: TrafficCapture,
+    body: Vec<u8>,
+    truncated: bool,
+    encoding: Option<header::HeaderValue>,
+    standalone: bool,
+}
+
+impl VerdictCapture {
+    fn extend(&mut self, bytes: &[u8]) {
+        let room = MAX_SSE_CAPTURE_BYTES.saturating_sub(self.body.len());
+        self.truncated |= bytes.len() > room;
+        self.body.extend_from_slice(&bytes[..bytes.len().min(room)]);
+    }
+}
+
+fn decode_capture(body: &[u8], encoding: &str) -> std::io::Result<Vec<u8>> {
+    let reader: Box<dyn Read + '_> = match encoding {
+        "identity" | "" => return Ok(body.to_vec()),
+        "gzip" => Box::new(flate2::read::GzDecoder::new(body)),
+        "br" => Box::new(brotli_decompressor::Decompressor::new(body, 4096)),
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "unsupported content encoding",
+            ));
+        }
+    };
+    let mut decoded = Vec::new();
+    reader
+        .take(MAX_SSE_CAPTURE_BYTES as u64 + 1)
+        .read_to_end(&mut decoded)?;
+    Ok(decoded)
+}
+
+impl Drop for VerdictCapture {
+    fn drop(&mut self) {
+        let encoding = self
+            .encoding
+            .as_ref()
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("identity");
+        let (decoded, decoded_ok) = match decode_capture(&self.body, encoding) {
+            Ok(mut bytes) => {
+                self.truncated |= bytes.len() > MAX_SSE_CAPTURE_BYTES;
+                bytes.truncate(MAX_SSE_CAPTURE_BYTES);
+                (bytes, true)
+            }
+            Err(_) => (Vec::new(), false),
+        };
+        let frames = if let Ok(payload) = serde_json::from_slice::<Value>(&decoded) {
+            vec![payload]
+        } else {
+            crate::anthropic::sse::parse_sse_events(&decoded)
+                .into_iter()
+                .filter_map(|frame| serde_json::from_str(&frame.data).ok())
+                .collect()
+        };
+        let verdicts: Vec<_> = frames
+            .iter()
+            .filter_map(|value| value.get("safeguard_results"))
+            .collect();
+        let tool_use_ids: Vec<_> = frames
+            .iter()
+            .flat_map(|value| {
+                value
+                    .get("content_block")
+                    .into_iter()
+                    .chain(
+                        value
+                            .get("content")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten(),
+                    )
+                    .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
+                    .filter_map(|block| block.get("id"))
+            })
+            .collect();
+        let standalone_response: Vec<_> = frames
+            .iter()
+            .filter(|_| self.standalone)
+            .flat_map(|value| {
+                value
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|block| block.get("text"))
+            })
+            .collect();
+        self.capture.write_json(
+            "034-safeguard-results",
+            &json!({
+                "tool_use_ids": tool_use_ids, "safeguard_results": verdicts,
+                "standalone_classifier_response": standalone_response,
+                "encoding": encoding, "decoded": decoded_ok, "truncated": self.truncated,
+            }),
+        );
     }
 }
 
@@ -170,6 +358,46 @@ mod tests {
         "event: message_delta\ndata: {\"type\":\"message_delta\",\"safeguard_results\":[{\"type\":\"dangerous_tool_use\",\"status\":{\"type\":\"available\",\"tool_uses\":{\"toolu_fixture\":{\"type\":\"evaluated\",\"outcome\":\"not_flagged\"}}}}]}\n\n",
         "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
     );
+
+    #[test]
+    fn captured_stream_retains_tool_ids_and_safety_verdict() {
+        let path = tempfile::tempdir().unwrap();
+        {
+            let mut tap = VerdictCapture {
+                capture: crate::traffic::test_capture(path.path().to_path_buf()),
+                body: Vec::new(),
+                truncated: false,
+                encoding: None,
+                standalone: false,
+            };
+            for bytes in STREAM.as_bytes().chunks(17) {
+                tap.extend(bytes);
+            }
+        }
+        let saved: Value = serde_json::from_slice(
+            &std::fs::read(path.path().join("001-034-safeguard-results.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["tool_use_ids"], json!(["toolu_fixture"]));
+        assert_eq!(
+            saved["safeguard_results"][0][0]["status"]["tool_uses"]["toolu_fixture"]["outcome"],
+            "not_flagged"
+        );
+        assert_eq!(saved["truncated"], false);
+    }
+
+    #[test]
+    fn decodes_capture_copies_for_gzip_and_brotli() {
+        use std::io::Write;
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(b"{}").unwrap();
+        assert_eq!(
+            decode_capture(&gzip.finish().unwrap(), "gzip").unwrap(),
+            b"{}"
+        );
+        let brotli = hex::decode("8b00807b7d03").unwrap();
+        assert_eq!(decode_capture(&brotli, "br").unwrap(), b"{}");
+    }
 
     #[tokio::test]
     async fn preserves_claude_request_and_verdicts_and_separates_other_providers() {

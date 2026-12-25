@@ -2734,6 +2734,13 @@ fn write_codex_http_request_capture(
     body_json: &str,
     compressed_bytes: Option<usize>,
 ) {
+    traffic.write_full_request(
+        "022-full-upstream-request",
+        "POST",
+        url,
+        headers,
+        body_json.as_bytes(),
+    );
     let body = serde_json::from_str(body_json).unwrap_or_else(|_| {
         serde_json::json!({
             "unparseable": true,

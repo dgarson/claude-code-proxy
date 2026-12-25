@@ -30,6 +30,11 @@ pub struct TrafficCaptureOptions {
     pub state_dir_override: Option<PathBuf>,
 }
 
+/// Also save complete application requests, with credential fields removed.
+pub fn full_request_capture_enabled() -> bool {
+    std::env::var("CCP_FULL_REQUEST_CAPTURE").as_deref() == Ok("1")
+}
+
 pub fn traffic_capture_enabled() -> bool {
     traffic_capture_enabled_for_env(&std::env::vars().collect())
 }
@@ -78,6 +83,43 @@ impl TrafficCapture {
             .into_bytes();
         let path = self.next_artifact_path(name, true);
         let _ = write_bytes(path, &payload);
+    }
+
+    pub fn write_full_request(
+        &self,
+        name: &str,
+        method: &str,
+        url: &str,
+        headers: &http::HeaderMap,
+        body: &[u8],
+    ) {
+        if !full_request_capture_enabled() {
+            return;
+        }
+        let Ok(mut payload) = serde_json::from_slice::<Value>(body) else {
+            return;
+        };
+        mask_request_credentials(&mut payload);
+        let headers: Vec<_> = headers
+            .iter()
+            .map(|(name, value)| {
+                let value = if credential_field(name.as_str()) || name.as_str().contains("api-key")
+                {
+                    Value::String("[credential redacted]".into())
+                } else if let Ok(value) = value.to_str() {
+                    Value::String(value.into())
+                } else {
+                    serde_json::json!({"bytes": value.as_bytes()})
+                };
+                (name.as_str(), value)
+            })
+            .collect();
+        let record = serde_json::json!({
+            "method": method, "url": url, "headers": headers, "payload": payload,
+        });
+        if let Ok(bytes) = serde_json::to_vec_pretty(&record) {
+            self.write_bytes(&format!("{name}.json"), &bytes);
+        }
     }
 
     pub fn write_text(&self, name: &str, text: &str) {
@@ -146,6 +188,45 @@ pub(crate) fn test_capture(root: PathBuf) -> TrafficCapture {
         root,
         artifact_counter: Mutex::new(0),
         event_counter: Mutex::new(0),
+    }
+}
+
+fn credential_field(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-api-key"
+            | "api_key"
+            | "apikey"
+            | "x-auth-token"
+            | "x-goog-api-key"
+            | "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "oauth_token"
+            | "bearer_token"
+            | "token"
+            | "client_secret"
+            | "password"
+    )
+}
+
+fn mask_request_credentials(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            for (name, value) in fields {
+                if credential_field(name) {
+                    *value = Value::String("[credential redacted]".into());
+                } else {
+                    mask_request_credentials(value);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(mask_request_credentials),
+        _ => {}
     }
 }
 
@@ -480,6 +561,21 @@ fn _provider_alias(_provider: &str) -> Option<AliasProvider> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_request_payload_preserves_noncredential_values() {
+        let mut body = serde_json::json!({
+            "metadata": {"user_id": "fixture-user", "identity": "fixture-identity"},
+            "messages": [{"code":"fixture-code", "api_key":"fixture-private"}],
+            "safeguards": [{"type": "dangerous_tool_use"}]
+        });
+        mask_request_credentials(&mut body);
+        assert_eq!(body["metadata"]["user_id"], "fixture-user");
+        assert_eq!(body["metadata"]["identity"], "fixture-identity");
+        assert_eq!(body["messages"][0]["code"], "fixture-code");
+        assert_eq!(body["messages"][0]["api_key"], "[credential redacted]");
+        assert_eq!(body["safeguards"][0]["type"], "dangerous_tool_use");
+    }
 
     #[test]
     fn redact_traffic_strips_input_image_data_urls() {

@@ -33,3 +33,23 @@ a benign Auto mode command on Claude Sonnet with no classifier warning.
 A Claude-led Manual-mode test launched one Codex and one OpenCode Go
 subagent, and each returned its expected reply using the existing
 subscriptions. Tests used synthetic prompts.
+
+## Short diagnostic captures
+
+Run a separate loopback instance with `CCP_TRAFFIC_LOG=1` and a private
+`XDG_STATE_HOME`. Native Claude requests then store the upstream body,
+response headers, and a bounded summary of safety verdicts and tool-use IDs
+under the regular traffic directory. The relay sends the response unchanged.
+
+Set `CCP_FULL_REQUEST_CAPTURE=1` as well to record complete application-level
+HTTP headers and JSON for Messages ingress, native Claude, Codex HTTP and
+OpenCode Go HTTP. Auth and cookie headers and structured credential fields in
+the body are masked. The full capture can still contain paths, identifiers,
+prompts, tool inputs and any secrets embedded in ordinary text. Use synthetic
+inputs and disable both switches outside the reproduction. HTTP/2 framing
+headers and other transport-added metadata are outside the application capture.
+Raine's existing WebSocket capture covers Codex on WebSocket.
+
+Gzip and Brotli responses are decoded only in the bounded capture tap.
+Brotli uses brotli-decompressor 6.4.2 (BSD-3-Clause or MIT) and its
+alloc-no-stdlib 3.0.0 and alloc-stdlib 0.3.0 dependencies (BSD-3-Clause).

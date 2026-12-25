@@ -140,11 +140,24 @@ impl OpenCodeClient {
                     .header("anthropic-version", "2023-06-01");
             }
         }
-        let response = request.send().await.map_err(|_| OpenCodeError {
+        let failed = |_| OpenCodeError {
             status: StatusCode::BAD_GATEWAY,
             retry_after: None,
             message: "OpenCode Go upstream request failed".to_string(),
-        })?;
+        };
+        let request = request.build().map_err(failed)?;
+        if let Some(capture) = traffic.as_ref()
+            && let Some(bytes) = request.body().and_then(reqwest::Body::as_bytes)
+        {
+            capture.write_full_request(
+                "022-full-upstream-request",
+                request.method().as_str(),
+                request.url().as_str(),
+                request.headers(),
+                bytes,
+            );
+        }
+        let response = self.client.execute(request).await.map_err(failed)?;
 
         if let Some(capture) = traffic.as_ref() {
             capture.write_json(
