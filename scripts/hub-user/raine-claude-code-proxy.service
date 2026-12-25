@@ -1,0 +1,17 @@
+[Unit]
+Description=Raine model proxy for the operator's Claude Code sessions
+After=network-online.target
+
+[Service]
+Type=simple
+LoadCredentialEncrypted=opencode-go-claude:%h/.config/credstore.encrypted/opencode-go-claude
+Environment=CCP_CONFIG_DIR=%h/.config/claude-code-proxy
+ExecStart=%h/.local/libexec/raine-claude-code-proxy/serve
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=120
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

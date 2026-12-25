@@ -1,0 +1,8 @@
+{
+  "bindAddress": "127.0.0.1",
+  "port": 18765,
+  "aliasProvider": "codex",
+  "opencode": {
+    "baseUrl": "https://opencode.ai/inference/go/v1"
+  }
+}

@@ -1,0 +1,11 @@
+#!/bin/bash
+set +x
+set -euo pipefail
+umask 077
+unset OPENCODE_API_KEY CCP_OPENCODE_BASE_URL CCP_QWEN_SHADOW_WORKER
+CCP_OPENCODE_API_KEY=$(/usr/bin/cat "${CREDENTIALS_DIRECTORY:?}/opencode-go-claude")
+test -n "$CCP_OPENCODE_API_KEY"
+export CCP_OPENCODE_API_KEY
+export CCP_BIND_ADDRESS=127.0.0.1 CCP_TRAFFIC_LOG=0 CCP_FULL_REQUEST_CAPTURE=0
+export CCP_CLAUDE_SUBSCRIPTION_PASSTHROUGH=1
+exec "$HOME/.local/bin/claude-code-proxy-local" serve --no-monitor --port 18765

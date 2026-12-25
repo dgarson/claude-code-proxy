@@ -1,0 +1,98 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+config="$HOME/.config/claude-code-proxy"
+binary="$HOME/.local/bin/claude-code-proxy-local"
+worker="$HOME/.local/libexec/raine-claude-code-proxy"
+unit="$HOME/.config/systemd/user/raine-claude-code-proxy.service"
+case "${1:-}" in
+stage)
+  source=${2:?Provide the local Linux binary}
+  test -x "$source"
+  test -r "$HOME/.config/credstore.encrypted/opencode-go-claude"
+  if [[ -n $(/usr/bin/ss -H -ltn 'sport = :18765') ]]; then
+    printf '%s\n' 'Port 18765 is already listening.' >&2
+    exit 1
+  fi
+  for path in "$binary" "$worker/serve" "$unit" "$config/config.json"; do
+    if [[ -e $path || -L $path ]]; then
+      printf 'Existing path: %s\n' "$path" >&2
+      exit 1
+    fi
+  done
+  /usr/bin/install -d -m 0700 "$config" "$worker"
+  /usr/bin/mkdir -p "$(dirname -- "$unit")" "$(dirname -- "$binary")"
+  /usr/bin/install -m 0700 "$source" "$binary"
+  /usr/bin/install -m 0700 "$dir/serve" "$worker/serve"
+  /usr/bin/install -m 0600 "$dir/config.json" "$config/config.json"
+  /usr/bin/install -m 0644 "$dir/raine-claude-code-proxy.service" "$unit"
+  /usr/bin/systemctl --user daemon-reload
+  /usr/bin/systemctl --user enable --now raine-claude-code-proxy.service
+  for ((i=0; i<15; i++)); do
+    if /usr/bin/curl --noproxy '*' -fsS --max-time 1 'http://127.0.0.1:18765/healthz' 2>/dev/null; then
+      printf '\n'
+      exit 0
+    fi
+    /usr/bin/sleep 1
+  done
+  exit 1
+  ;;
+activate)
+  CCP_CONFIG_DIR="$config" "$binary" codex auth status >/dev/null
+  /usr/bin/curl --noproxy '*' -fsS --max-time 2 'http://127.0.0.1:18765/healthz' >/dev/null
+  /usr/bin/python3 - "$dir" "$config" "$HOME/.claude" <<'PY'
+import json
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+source, proxy, claude = map(Path, sys.argv[1:])
+settings = claude / 'settings.json'
+backup = proxy / 'settings.before-raine.json'
+agents = claude / 'agents'
+names = ('codex-builder.md', 'go-researcher.md')
+targets = [backup, *(agents / name for name in names)]
+assert settings.is_file() and not settings.is_symlink()
+assert not agents.is_symlink()
+assert all(not os.path.lexists(path) for path in targets), 'Existing backup or agent definition'
+profile = json.loads(settings.read_text())
+env = profile.setdefault('env', {})
+assert not any(env.get(key) for key in (
+    'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN'
+)), 'Existing Claude authentication or routing override'
+env['ANTHROPIC_BASE_URL'] = 'http://127.0.0.1:18765'
+agents.mkdir(mode=0o700, exist_ok=True)
+created = []
+temporary = None
+try:
+    with backup.open('xb') as file:
+        created.append(backup)
+        file.write(settings.read_bytes())
+    for name in names:
+        target = agents / name
+        with target.open('xb') as file:
+            created.append(target)
+            with (source / name).open('rb') as original:
+                shutil.copyfileobj(original, file)
+    with tempfile.NamedTemporaryFile(mode='w', dir=claude, delete=False) as file:
+        temporary = Path(file.name)
+        json.dump(profile, file, indent=2, ensure_ascii=False)
+        file.write('\n')
+    os.replace(temporary, settings)
+except BaseException:
+    for target in created:
+        target.unlink(missing_ok=True)
+    if temporary is not None:
+        temporary.unlink(missing_ok=True)
+    raise
+PY
+  printf '%s\n' 'Plain Claude Code now points to the local Raine proxy.'
+  ;;
+*)
+  printf 'Usage: %s stage /absolute/path/to/linux-binary | activate\n' "$0" >&2
+  exit 2
+  ;;
+esac
