@@ -1962,9 +1962,9 @@ pub(crate) struct CodexCli;
 
 impl CliHandlers for CodexCli {
     fn login(&self) -> Result<(), anyhow::Error> {
+        let manager = CodexAuthManager::new(file_store());
+        manager.require_standalone_auth()?;
         let tokens = run_browser_login()?;
-        let store = file_store();
-        let manager = CodexAuthManager::new(store);
         let saved = manager.persist_initial_tokens(&tokens)?;
         print!(
             "{}",
@@ -1974,9 +1974,9 @@ impl CliHandlers for CodexCli {
     }
 
     fn device(&self) -> Result<(), anyhow::Error> {
+        let manager = CodexAuthManager::new(file_store());
+        manager.require_standalone_auth()?;
         let tokens = DeviceAuthClient::new().run()?;
-        let store = file_store();
-        let manager = CodexAuthManager::new(store);
         let saved = manager.persist_initial_tokens(&tokens)?;
         print!(
             "{}",
@@ -1986,8 +1986,16 @@ impl CliHandlers for CodexCli {
     }
 
     fn status(&self) -> Result<(), anyhow::Error> {
-        let store = file_store();
-        let stored = store.load_auth()?;
+        let manager = CodexAuthManager::new(file_store());
+        let stored = manager.load_auth()?;
+        if manager.uses_native_auth()? {
+            if let Some(auth) = stored {
+                println!("Logged in using native Codex ChatGPT authentication");
+                println!("{}", format_expiry(auth.expires, now_ms()));
+                return Ok(());
+            }
+            anyhow::bail!("Native Codex is not authenticated");
+        }
         match stored {
             Some(auth) => {
                 println!(
@@ -1995,7 +2003,7 @@ impl CliHandlers for CodexCli {
                     auth.account_id.as_deref().unwrap_or("(none)")
                 );
                 println!("{}", format_expiry(auth.expires, now_ms()));
-                println!("Storage: {}", store.auth_path());
+                println!("Storage: {}", manager.store.auth_path());
                 Ok(())
             }
             None => {
@@ -2005,8 +2013,9 @@ impl CliHandlers for CodexCli {
     }
 
     fn logout(&self) -> Result<(), anyhow::Error> {
-        let store = file_store();
-        store.clear_auth()?;
+        let manager = CodexAuthManager::new(file_store());
+        manager.require_standalone_auth()?;
+        manager.store.clear_auth()?;
         println!("Logged out");
         Ok(())
     }
