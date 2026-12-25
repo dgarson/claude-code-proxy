@@ -89,8 +89,11 @@ except BaseException:
     raise
 PY
   printf '%s\n' 'Plain Claude Code now points to the local Raine proxy.'
-  if ! CCP_CONFIG_DIR="$config" "$binary" codex auth status >/dev/null 2>&1; then
-    printf '%s\n' 'The Codex route will become available after the proxy Codex sign-in.' >&2
+  native=$("$HOME/.local/bin/mise" which codex) ||
+    native="$HOME/.local/share/mise/shims/codex"
+  if ! CCP_CONFIG_DIR="$config" CODEX_HOME="$HOME/.codex" CCP_CODEX_NATIVE_CLI="$native" \
+    "$binary" codex auth status >/dev/null 2>&1; then
+    printf '%s\n' 'The Codex route requires an existing native Codex ChatGPT login.' >&2
   fi
   ;;
 *)
