@@ -224,7 +224,7 @@ impl VerdictCapture {
 fn decode_capture(body: &[u8], encoding: &str) -> std::io::Result<Vec<u8>> {
     let reader: Box<dyn Read + '_> = match encoding {
         "identity" | "" => return Ok(body.to_vec()),
-        "gzip" => Box::new(flate2::read::GzDecoder::new(body)),
+        "gzip" => Box::new(flate2::read::MultiGzDecoder::new(body)),
         "br" => Box::new(brotli_decompressor::Decompressor::new(body, 4096)),
         _ => {
             return Err(std::io::Error::new(
@@ -265,7 +265,13 @@ impl Drop for VerdictCapture {
         };
         let verdicts: Vec<_> = frames
             .iter()
+            .flat_map(|value| [Some(value), value.get("delta"), value.get("message")])
+            .flatten()
             .filter_map(|value| value.get("safeguard_results"))
+            .collect();
+        let event_types: Vec<_> = frames
+            .iter()
+            .filter_map(|value| value.get("type"))
             .collect();
         let tool_use_ids: Vec<_> = frames
             .iter()
@@ -302,6 +308,7 @@ impl Drop for VerdictCapture {
                 "tool_use_ids": tool_use_ids, "safeguard_results": verdicts,
                 "standalone_classifier_response": standalone_response,
                 "encoding": encoding, "decoded": decoded_ok, "truncated": self.truncated,
+                "event_types": event_types,
             }),
         );
     }
@@ -391,9 +398,13 @@ mod tests {
         use std::io::Write;
         let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         gzip.write_all(b"{}").unwrap();
+        let first = gzip.finish().unwrap();
+        assert_eq!(decode_capture(&first, "gzip").unwrap(), b"{}");
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(b"[]").unwrap();
         assert_eq!(
-            decode_capture(&gzip.finish().unwrap(), "gzip").unwrap(),
-            b"{}"
+            decode_capture(&[first, gzip.finish().unwrap()].concat(), "gzip").unwrap(),
+            b"{}[]"
         );
         let brotli = hex::decode("8b00807b7d03").unwrap();
         assert_eq!(decode_capture(&brotli, "br").unwrap(), b"{}");
