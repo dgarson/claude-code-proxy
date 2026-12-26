@@ -86,6 +86,7 @@ if (import.meta.main) {
             const directory = mkdtempSync(join(tmpdir(), "review-and-fix-"));
             location = join(directory, "review.diff");
             writeFileSync(location, patch, { mode: 0o400, flag: "wx" });
+            writeFileSync(join(directory, "snapshot.json"), JSON.stringify(result), { mode: 0o400, flag: "wx" });
         }
         console.log(JSON.stringify({ ...result, snapshot: location }));
     } catch (error) {
