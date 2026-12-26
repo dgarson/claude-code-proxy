@@ -19,7 +19,7 @@ review-and-fix)
     test ! -L "$directory"
   done
   mkdir -p -- "$skill_dir" "$agent_dir"
-  targets=("$skill_dir/SKILL.md" "$skill_dir/snapshot.ts" "$skill_dir/checkpoint.ts" "$agent_dir/patch-glm.md"
+  targets=("$skill_dir/SKILL.md" "$skill_dir/snapshot.ts" "$skill_dir/checkpoint.ts" "$skill_dir/background.ts" "$agent_dir/patch-glm.md"
     "$agent_dir/patch-deepseek.md" "$agent_dir/patch-codex.md")
   for target in "${targets[@]}"; do
     if [[ -e $target || -L $target ]]; then

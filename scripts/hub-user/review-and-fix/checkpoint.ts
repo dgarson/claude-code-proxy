@@ -90,6 +90,7 @@ export function checkpoint(command: string, patchPath: string, arguments_: strin
     return {
         ...identity,
         snapshot: patch,
+        backgroundActive: existsSync(join(directory, "background.active.json")),
         phase: record.phase,
         round: record.round,
         repairEvidence: existsSync(repairPath) ? repairPath : null,

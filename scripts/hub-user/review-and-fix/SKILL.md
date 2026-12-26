@@ -2,7 +2,7 @@
 name: review-and-fix
 description: Review the active Git diff with selected Go models, have Codex repair reproduced findings, and independently verify the revised patch.
 disable-model-invocation: true
-argument-hint: "[base and scope | resume /absolute/path/to/review.diff]"
+argument-hint: "[base and scope | background BASE | background resume SNAPSHOT | resume SNAPSHOT]"
 ---
 
 Lead this workflow in the current Claude session. The user's brief is $ARGUMENTS. Review only material eligible to send to OpenCode Go. Follow checkout rules for scope, disclosures, approvals, worktrees, required readings, and tests.
@@ -11,6 +11,10 @@ Lead this workflow in the current Claude session. The user's brief is $ARGUMENTS
 
 1. Inspect Git status. Use the requested base first, HEAD for local edits, or the merge base with the intended target for a clean branch. Capture with `node "${CLAUDE_SKILL_DIR}/snapshot.ts" capture BASE [-- PATH ...]`, using checkout-relative paths. Scope intended untracked files explicitly. If the starting diff is empty, remove its scratch folder and stop. Report binary portions unavailable for text review. Stop if capture fails.
 2. Use the returned reviewer names and reasons. Promote to both patch-glm and patch-deepseek when interacting invariants, shared state, cross-component behavior, or costly failure warrants it. Record why. Write the requirements, scope and approved tests into a brief file in the snapshot directory. For a verification round, include the recorded test evidence and where to find each reviewer's own original findings. Open the checkpoint before launching any reviewer with `node "${CLAUDE_SKILL_DIR}/checkpoint.ts" open SNAPSHOT review 1 BRIEF_FILE REVIEWER ...`. For verification, use `verify 1` after the initial repair or `verify 2` after the additional repair. Keep and show the snapshot path as the resume handle.
+
+## Optional background review
+
+If the user starts with `/review-and-fix background ...`, capture and open the review checkpoint as above. Save a compact brief that can be reviewed from the diff and specifically named source. Run `node "${CLAUDE_SKILL_DIR}/background.ts" start SNAPSHOT`. Print the job ID, snapshot and result paths. The local Claude supervisor owns the read-only review; the current session can exit. The job retries each unfinished reviewer once only when its own deadline expires. It records completed reports and leaves any other failures visible. To cancel, use `claude stop JOB_ID`. Do not also dispatch reviewers in the current session. When the job is done, use `/review-and-fix resume SNAPSHOT` to continue adjudication and any Codex repair in the foreground. For an existing review or verification checkpoint, use `/review-and-fix background resume SNAPSHOT`. First run checkpoint status and reconcile any earlier reviewer attempts as in step 5. Start the job only when prior attempts are known to have ended and the checkpoint has pending reviewers. A checkpoint with backgroundActive is owned by a background job; inspect that job rather than starting its reviewers manually. If the supervisor itself was killed and left a stale marker, keep the checkpoint. Only after confirming the job and its reviewer sessions have ended, remove the snapshot directory's background.active.json and resume.
 
 ## Review and resume
 
