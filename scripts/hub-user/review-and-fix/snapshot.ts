@@ -82,7 +82,7 @@ if (import.meta.main) {
         }
         const { patch, ...result } = snapshot(base, paths);
         let location = null;
-        if (mode === "capture" && patch) {
+        if (mode === "capture") {
             const directory = mkdtempSync(join(tmpdir(), "review-and-fix-"));
             location = join(directory, "review.diff");
             writeFileSync(location, patch, { mode: 0o400, flag: "wx" });

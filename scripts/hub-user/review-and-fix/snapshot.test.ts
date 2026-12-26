@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -42,6 +42,14 @@ test("captures the tracked union plus explicitly scoped new files without stagin
         write("two.ts", "different");
         assert.notEqual(snapshot(initial.base, [], root).sha256, initial.sha256);
         assert.match(run("status", "--short"), /^M  one.ts\n M two.ts\n\?\? "new file.ts"/);
+        run("restore", "--staged", "--worktree", "one.ts", "two.ts");
+        const helper = new URL("./snapshot.ts", import.meta.url);
+        const empty = JSON.parse(execFileSync(process.execPath, [helper.pathname, "capture", "HEAD"], {
+            cwd: root, encoding: "utf8", env: { ...process.env, TMPDIR: root },
+        }));
+        assert.equal(empty.files, 0);
+        assert.equal(readFileSync(empty.snapshot, "utf8"), "");
+        assert.equal(empty.sha256, snapshot("HEAD", [], root).sha256);
     } finally {
         rmSync(root, { recursive: true, force: true });
     }
