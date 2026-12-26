@@ -7,6 +7,58 @@ binary="$HOME/.local/bin/claude-code-proxy-local"
 worker="$HOME/.local/libexec/raine-claude-code-proxy"
 unit="$HOME/.config/systemd/user/raine-claude-code-proxy.service"
 case "${1:-}" in
+dispatch)
+  origin=${2:?Provide the Home Assistant origin}
+  token_file=${3:?Provide the path to the host-local Home Assistant token}
+  [[ $token_file = /* ]]
+  dispatch_dir="$HOME/.config/go-dispatch"
+  agent_dir="$HOME/.claude/agents"
+  recipe="$dispatch_dir/dispatch-read.ts"
+  agent="$agent_dir/go-dispatch.md"
+  node_binary=$(command -v node)
+  claude_binary=$(command -v claude)
+  [[ $node_binary = /* && $claude_binary = /* ]]
+  test ! -L "$dispatch_dir"
+  test ! -L "$agent_dir"
+  mkdir -p -- "$dispatch_dir" "$agent_dir"
+  for target in "$recipe" "$agent"; do
+    if [[ -e $target || -L $target ]]; then
+      if [[ ! -f $target || -L $target ]] || ! cmp -s "$dir/${target##*/}" "$target"; then
+        printf 'Existing dispatch file differs: %s\n' "$target" >&2
+        exit 1
+      fi
+    fi
+  done
+  for target in "$recipe" "$agent"; do
+    if [[ ! -e $target ]]; then
+      temporary=$(mktemp "${target}.XXXXXX")
+      if /usr/bin/install -m 0600 "$dir/${target##*/}" "$temporary" && ln "$temporary" "$target"; then
+        rm -f -- "$temporary"
+      else
+        rm -f -- "$temporary"
+        exit 1
+      fi
+    fi
+  done
+  registration=$("$node_binary" -e '
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const file = path.join(process.env.HOME, ".claude.json");
+    if (!fs.existsSync(file)) { console.log("absent"); process.exit(0); }
+    const config = JSON.parse(fs.readFileSync(file, "utf8"));
+    const server = config.mcpServers?.["dispatch-read"];
+    const [command, ...args] = process.argv.slice(1);
+    if (!server) console.log("absent");
+    else if (server.command === command && JSON.stringify(server.args) === JSON.stringify(args)) console.log("match");
+    else console.log("conflict");
+  ' "$node_binary" "$recipe" "$origin" "$token_file")
+  case "$registration" in
+    absent) "$claude_binary" mcp add --transport stdio --scope user dispatch-read -- "$node_binary" "$recipe" "$origin" "$token_file" ;;
+    match) printf '%s\n' 'dispatch-read already registered.' ;;
+    *) printf '%s\n' 'Existing dispatch-read registration differs.' >&2; exit 1 ;;
+  esac
+  printf '%s\n' 'Available in Claude Code: go-dispatch'
+  ;;
 agents)
   agent_dir="$HOME/.claude/agents"
   test ! -L "$agent_dir"
@@ -125,7 +177,7 @@ PY
   fi
   ;;
 *)
-  printf 'Usage: %s stage /absolute/path/to/linux-binary | activate | agents\n' "$0" >&2
+  printf 'Usage: %s stage /absolute/path/to/linux-binary | activate | agents | dispatch origin token-file\n' "$0" >&2
   exit 2
   ;;
 esac
