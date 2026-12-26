@@ -46,8 +46,14 @@ console.log(JSON.stringify({subtype:"task_notification",status:"completed",tool_
         writeFileSync(join(bin, "claude"), `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`, { mode: 0o700 });
         const owner = join(directory, "background.active.json");
         writeFileSync(owner, JSON.stringify({ token: "fixture", sha256, pending: ["patch-deepseek"] }));
-        const result = JSON.parse(run("./background.ts", "work", snapshot, "fixture", "1"));
+        const result = JSON.parse(run("./background.ts", "work", snapshot, "fixture", "1", "7"));
         assert.equal(result.sha256, sha256);
+        assert.deepEqual(result.deadlines, { first: 1, deepseekRetry: 7 });
+        assert.deepEqual(result.attempts.map((attempt: { deadline: number }) => attempt.deadline), [1, 7]);
+        assert.throws(() => run("./background.ts", "start", snapshot, "--deepseek-retry-seconds", "1801"),
+            /Deadlines must be integer seconds/);
+        assert.throws(() => run("./background.ts", "start", snapshot, "--deepseek-retry-seconds"),
+            /Usage:/);
         assert.deepEqual(result.pending, []);
         assert.deepEqual(result.attempts.map((item: { reviewer: string; timedOut: boolean; completed: boolean }) =>
             [item.reviewer, item.timedOut, item.completed]), [
