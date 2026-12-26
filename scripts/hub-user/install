@@ -7,6 +7,37 @@ binary="$HOME/.local/bin/claude-code-proxy-local"
 worker="$HOME/.local/libexec/raine-claude-code-proxy"
 unit="$HOME/.config/systemd/user/raine-claude-code-proxy.service"
 case "${1:-}" in
+review-and-fix)
+  skill_dir="$HOME/.claude/skills/review-and-fix"
+  agent_dir="$HOME/.claude/agents"
+  for directory in "$HOME/.claude/skills" "$skill_dir" "$agent_dir"; do
+    test ! -L "$directory"
+  done
+  mkdir -p -- "$skill_dir" "$agent_dir"
+  source="$dir/review-and-fix"
+  targets=("$skill_dir/SKILL.md" "$skill_dir/snapshot.ts" "$agent_dir/patch-glm.md"
+    "$agent_dir/patch-deepseek.md" "$agent_dir/patch-codex.md")
+  for target in "${targets[@]}"; do
+    if [[ -e $target || -L $target ]]; then
+      if [[ ! -f $target || -L $target ]] || ! cmp -s "$source/${target##*/}" "$target"; then
+        printf 'Existing workflow file differs: %s\n' "$target" >&2
+        exit 1
+      fi
+    fi
+  done
+  for target in "${targets[@]}"; do
+    if [[ ! -e $target ]]; then
+      temporary=$(mktemp "${target}.XXXXXX")
+      if /usr/bin/install -m 0600 "$source/${target##*/}" "$temporary" && ln "$temporary" "$target"; then
+        rm -f -- "$temporary"
+      else
+        rm -f -- "$temporary"
+        exit 1
+      fi
+    fi
+  done
+  printf '%s\n' 'Available in Claude Code: /review-and-fix'
+  ;;
 dispatch)
   origin=${2:?Provide the Home Assistant origin}
   token_file=${3:?Provide the path to the host-local Home Assistant token}
@@ -177,7 +208,7 @@ PY
   fi
   ;;
 *)
-  printf 'Usage: %s stage /absolute/path/to/linux-binary | activate | agents | dispatch origin token-file\n' "$0" >&2
+  printf 'Usage: %s stage /absolute/path/to/linux-binary | activate | agents | dispatch origin token-file | review-and-fix\n' "$0" >&2
   exit 2
   ;;
 esac
