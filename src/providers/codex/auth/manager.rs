@@ -7,6 +7,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use super::constants::{CLIENT_ID, ISSUER, REFRESH_MARGIN_MS};
 use super::jwt::{TokenResponse, extract_account_id, validate_token_response};
+use super::native::NativeCodexAuth;
 use super::token_store::{CodexTokenStore, StoredAuth};
 use crate::auth::AuthStorage;
 
@@ -17,6 +18,7 @@ pub struct CodexAuthManager<S: AuthStorage<StoredAuth>> {
     pub store: CodexTokenStore<S>,
     #[cfg(test)]
     test_auth: Arc<Mutex<Option<StoredAuth>>>,
+    native: anyhow::Result<Option<NativeCodexAuth>>,
     refresh_lock: Arc<AsyncMutex<()>>,
     refresh_client: reqwest::Client,
     token_endpoint: String,
@@ -24,7 +26,9 @@ pub struct CodexAuthManager<S: AuthStorage<StoredAuth>> {
 
 impl<S: AuthStorage<StoredAuth>> CodexAuthManager<S> {
     pub fn new(store: CodexTokenStore<S>) -> Self {
-        Self::new_with_token_endpoint(store, format!("{ISSUER}/oauth/token"))
+        let mut manager = Self::new_with_token_endpoint(store, format!("{ISSUER}/oauth/token"));
+        manager.native = NativeCodexAuth::from_env();
+        manager
     }
 
     fn new_with_token_endpoint(store: CodexTokenStore<S>, token_endpoint: String) -> Self {
@@ -32,6 +36,7 @@ impl<S: AuthStorage<StoredAuth>> CodexAuthManager<S> {
             store,
             #[cfg(test)]
             test_auth: Arc::new(Mutex::new(None)),
+            native: Ok(None),
             refresh_lock: CODEX_REFRESH_LOCK.clone(),
             refresh_client: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(15))
@@ -65,7 +70,7 @@ impl<S: AuthStorage<StoredAuth>> CodexAuthManager<S> {
         self.refresh(true, Some(rejected_access)).await
     }
 
-    fn load_auth(&self) -> Result<Option<StoredAuth>, anyhow::Error> {
+    pub(crate) fn load_auth(&self) -> Result<Option<StoredAuth>, anyhow::Error> {
         #[cfg(test)]
         if let Some(auth) = self
             .test_auth
@@ -76,7 +81,29 @@ impl<S: AuthStorage<StoredAuth>> CodexAuthManager<S> {
             return Ok(Some(auth));
         }
 
+        if let Some(native) = self.native_auth()? {
+            return native.load().map(Some);
+        }
         self.store.load_auth()
+    }
+
+    fn native_auth(&self) -> anyhow::Result<Option<&NativeCodexAuth>> {
+        self.native
+            .as_ref()
+            .map(Option::as_ref)
+            .map_err(|error| anyhow::anyhow!("{error}"))
+    }
+
+    pub(crate) fn uses_native_auth(&self) -> anyhow::Result<bool> {
+        Ok(self.native_auth()?.is_some())
+    }
+
+    pub(crate) fn require_standalone_auth(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.uses_native_auth()?,
+            "Manage this login with the native Codex CLI"
+        );
+        Ok(())
     }
 
     async fn refresh(
@@ -103,6 +130,9 @@ impl<S: AuthStorage<StoredAuth>> CodexAuthManager<S> {
     }
 
     async fn refresh_now(&self, current: &StoredAuth) -> Result<StoredAuth, anyhow::Error> {
+        if let Some(native) = self.native_auth()? {
+            return native.refresh().await;
+        }
         if current.refresh.is_empty() {
             anyhow::bail!("No refresh token stored; re-authenticate");
         }
